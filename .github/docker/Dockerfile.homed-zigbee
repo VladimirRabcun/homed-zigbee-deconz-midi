@@ -1,0 +1,17 @@
+FROM arm32v7/ubuntu:22.04
+
+ARG QT_MQTT_REF=v5.15.2
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      build-essential ca-certificates git patch \
+      qtbase5-dev qtbase5-private-dev libqt5serialport5-dev \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN git clone --depth 1 --branch "${QT_MQTT_REF}" https://github.com/qt/qtmqtt.git /tmp/qtmqtt \
+ && cd /tmp/qtmqtt \
+ && qmake \
+ && make -j"$(nproc)" \
+ && make install \
+ && rm -rf /tmp/qtmqtt

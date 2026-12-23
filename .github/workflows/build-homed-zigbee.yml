@@ -1,0 +1,211 @@
+name: Сборка HOMEd ZigBee (armhf)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zigbee_ref:
+        description: "Тег/ветка homed-service-zigbee (пусто — последний релиз)"
+        required: false
+        default: ""
+      common_ref:
+        description: "Тег/ветка homed-service-common (пусто — последний тег)"
+        required: false
+        default: ""
+      force:
+        description: "Пересобрать и перезаписать релиз"
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: '0 4 * * *'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      BUILDER_IMAGE: homed-zigbee-builder:latest
+
+    steps:
+      - name: Определить версии и необходимость сборки
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          zigbee_ref="${{ inputs.zigbee_ref }}"
+          common_ref="${{ inputs.common_ref }}"
+          force="${{ inputs.force }}"
+          [ -n "$force" ] || force="false"
+
+          if [ -z "$zigbee_ref" ]; then
+            zigbee_ref=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/u236/homed-service-zigbee/releases/latest" \
+              | jq -r '.tag_name // empty')
+          fi
+          if [ -z "$zigbee_ref" ]; then
+            zigbee_ref=$(curl -fsSL -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/u236/homed-service-zigbee/tags?per_page=100" \
+              | jq -r '[.[].name] | sort_by(split(".") | map(tonumber? // 0)) | last')
+          fi
+          if [ -z "$common_ref" ]; then
+            common_ref=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/u236/homed-service-common/releases/latest" \
+              | jq -r '.tag_name // empty' || true)
+          fi
+          if [ -z "$common_ref" ]; then
+            common_ref=$(curl -fsSL -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/u236/homed-service-common/tags?per_page=100" \
+              | jq -r '[.[].name] | sort_by(split(".") | map(tonumber? // 0)) | last')
+          fi
+          if [ -z "$zigbee_ref" ] || [ -z "$common_ref" ]; then
+            echo "Не удалось определить версии homed-service-zigbee/homed-service-common" >&2
+            exit 1
+          fi
+
+          release_tag="zigbee-v${zigbee_ref}"
+          should_build=true
+          if [ "$force" != "true" ] && gh release view "$release_tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            should_build=false
+          fi
+
+          echo "zigbee_ref=$zigbee_ref" >> "$GITHUB_OUTPUT"
+          echo "common_ref=$common_ref" >> "$GITHUB_OUTPUT"
+          echo "release_tag=$release_tag" >> "$GITHUB_OUTPUT"
+          echo "should_build=$should_build" >> "$GITHUB_OUTPUT"
+          echo "ZIGBEE_REF=$zigbee_ref" >> "$GITHUB_ENV"
+          echo "COMMON_REF=$common_ref" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=$release_tag" >> "$GITHUB_ENV"
+          echo "zigbee_ref=$zigbee_ref common_ref=$common_ref release=$release_tag should_build=$should_build"
+
+      - name: Получить репозиторий
+        uses: actions/checkout@v4
+
+      - name: Подготовить исходники и применить патч
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf .ci-build dist
+          mkdir -p .ci-build/homed-common .ci-build/homed-zigbee dist
+
+          curl -fsSL "https://github.com/u236/homed-service-common/archive/${COMMON_REF}.tar.gz" \
+            | tar -xz --strip-components=1 -C .ci-build/homed-common
+          curl -fsSL "https://github.com/u236/homed-service-zigbee/archive/${ZIGBEE_REF}.tar.gz" \
+            | tar -xz --strip-components=1 -C .ci-build/homed-zigbee
+
+          cd .ci-build/homed-zigbee
+          patch -p1 < "$GITHUB_WORKSPACE/homed-zigbee-midi-deconz.patch"
+
+      - name: Настроить QEMU для armhf
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+
+      - name: Настроить Docker Buildx
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Собрать/восстановить образ с Qt и QtMqtt
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .github/docker
+          file: .github/docker/Dockerfile.homed-zigbee
+          platforms: linux/arm/v7
+          tags: ${{ env.BUILDER_IMAGE }}
+          load: true
+          push: false
+          cache-from: type=gha,scope=homed-zigbee-builder
+          cache-to: type=gha,mode=max,scope=homed-zigbee-builder
+
+      - name: Собрать homed-zigbee (Ubuntu 22.04 armhf)
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/arm/v7 \
+            -v "$PWD:/workspace" -w /workspace \
+            -e ZIGBEE_REF="$ZIGBEE_REF" \
+            "$BUILDER_IMAGE" bash -c '
+              set -euxo pipefail
+              cd /workspace/.ci-build/homed-zigbee
+              qmake homed-zigbee.pro
+              make -j"$(nproc)"
+              ./homed-zigbee -v || true
+            '
+
+      - name: Собрать артефакты
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd .ci-build/homed-zigbee
+
+          file homed-zigbee
+          cp homed-zigbee "$GITHUB_WORKSPACE/dist/homed-zigbee"
+          cp homed-zigbee "$GITHUB_WORKSPACE/dist/homed-zigbee-linux-armhf"
+          mkdir -p "$GITHUB_WORKSPACE/dist/share/homed-zigbee" \
+                   "$GITHUB_WORKSPACE/dist/share/homed-common"
+          cp -a deploy/data/usr/share/homed-zigbee/. "$GITHUB_WORKSPACE/dist/share/homed-zigbee/"
+          cp -a ../homed-common/deploy/data/usr/share/homed-common/expose.json \
+            "$GITHUB_WORKSPACE/dist/share/homed-common/"
+
+          cd "$GITHUB_WORKSPACE/dist"
+          sha256sum homed-zigbee > homed-zigbee.sha256
+          sha256sum homed-zigbee-linux-armhf > homed-zigbee-linux-armhf.sha256
+          printf '%s\n' "${ZIGBEE_REF#v}" > homed-zigbee.version
+          tar -czf "homed-zigbee-${ZIGBEE_REF}-linux-armhf.tar.gz" homed-zigbee share
+          cp "homed-zigbee-${ZIGBEE_REF}-linux-armhf.tar.gz" homed-zigbee-linux-armhf.tar.gz
+          cat > build-info.txt <<EOF
+          zigbee_ref=${ZIGBEE_REF}
+          common_ref=${COMMON_REF}
+          target=linux-armhf (Ubuntu 22.04, Qt 5.15.3)
+          sha256=$(awk '{print $1}' homed-zigbee.sha256)
+          workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+
+          ls -l
+
+      - name: Загрузить артефакт
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: homed-zigbee-${{ steps.resolve.outputs.zigbee_ref }}-armhf
+          path: dist
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Опубликовать GitHub Release
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          rel="$RUNNER_TEMP/homed-zigbee-release"
+          rm -rf "$rel"
+          mkdir -p "$rel"
+          cp dist/homed-zigbee-linux-armhf \
+             dist/homed-zigbee-linux-armhf.tar.gz \
+             dist/homed-zigbee.version \
+             dist/homed-zigbee-linux-armhf.sha256 \
+             dist/build-info.txt \
+             "$rel/"
+          notes="Сборка homed-zigbee ${ZIGBEE_REF} с патчем deCONZ для Яндекс Станции Миди (common_ref=${COMMON_REF})."
+          if gh release view "$tag" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$tag" "$rel"/* --clobber -R "$GITHUB_REPOSITORY"
+            gh release edit "$tag" -R "$GITHUB_REPOSITORY" \
+              --title "HOMEd ZigBee ${ZIGBEE_REF} (deCONZ)" --notes "$notes"
+          else
+            gh release create "$tag" "$rel"/* -R "$GITHUB_REPOSITORY" \
+              --title "HOMEd ZigBee ${ZIGBEE_REF} (deCONZ)" --notes "$notes" --latest
+          fi

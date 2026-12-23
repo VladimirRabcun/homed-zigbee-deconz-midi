@@ -1,0 +1,896 @@
+Patch: deCONZ adapter for pulsar zigbee_service (Midi) on top of official homed-service-zigbee
+Apply from the source tree root: patch -p1 < homed-zigbee-midi-deconz.patch
+
+--- a/adapter.h
++++ b/adapter.h
+@@ -173,6 +173,7 @@
+     virtual void resetInterPanChannel(void) = 0;
+ 
+     inline bool ready(void) { return m_ready; }
++    virtual bool busy(void) { return false; }
+ 
+     inline QString manufacturerName(void) { return m_manufacturerName; }
+     inline QString modelName(void) { return m_modelName; }
+--- a/zigbee.cpp
++++ b/zigbee.cpp
+@@ -1,6 +1,7 @@
+ #include <QtEndian>
+ #include <QRandomGenerator>
+ #include "ezsp.h"
++#include "deconz.h"
+ #include "gpio.h"
+ #include "logger.h"
+ #include "zboss.h"
+@@ -49,7 +50,7 @@
+ 
+ void ZigBee::init(const QJsonObject &backup)
+ {
+-    QList <QString> list = {"ezsp", "zboss", "zigate", "znp"};
++    QList <QString> list = {"ezsp", "zboss", "zigate", "znp", "deconz"};
+     QString adapterType = m_config->value("zigbee/adapter", "znp").toString();
+ 
+     switch (list.indexOf(adapterType))
+@@ -58,6 +59,7 @@
+         case 1:  m_adapter = new ZBoss(m_config, this); break;
+         case 2:  m_adapter = new ZiGate(m_config, this); break;
+         case 3:  m_adapter = new ZStack(m_config, this); break;
++        case 4:  m_adapter = new Deconz(m_config, this); break;
+         default: logWarning << "Unrecognized adapter type" << adapterType; return;
+     }
+ 
+@@ -2034,14 +2036,50 @@
+ 
+         case ZDO_NODE_DESCRIPTOR_REQUEST:
+         {
+-            const nodeDescriptorResponseStruct *response = reinterpret_cast <const nodeDescriptorResponseStruct*> (payload.constData());
+-
+             if (device->interviewStatus() != InterviewStatus::NodeDescriptor)
+                 break;
+ 
++            if (payload.length() < 8)
++            {
++                QString reason = QString::asprintf("node descriptor response too short (%d bytes)", payload.length());
++
++                if (device->interviewRetry() < NETWORK_REQUEST_RETRIES)
++                {
++                    device->setInterviewRetry(device->interviewRetry() + 1);
++                    logWarning << device << "node descriptor response invalid:" << reason << ", retry" << device->interviewRetry();
++                    interviewDevice(device);
++                    break;
++                }
++
++                device->setInterviewRetry(0);
++                interviewError(device, reason);
++                break;
++            }
++
++            const nodeDescriptorResponseStruct *response = reinterpret_cast <const nodeDescriptorResponseStruct*> (payload.constData());
++
+             if (!response->status)
+             {
+-                device->setLogicalType(static_cast <LogicalType> (response->logicalType & 0x03));
++                LogicalType logicalType = static_cast <LogicalType> (response->logicalType & 0x03);
++
++                if (logicalType != LogicalType::Router && logicalType != LogicalType::EndDevice)
++                {
++                    QString reason = QString::asprintf("invalid node descriptor logical type 0x%02x", response->logicalType);
++
++                    if (device->interviewRetry() < NETWORK_REQUEST_RETRIES)
++                    {
++                        device->setInterviewRetry(device->interviewRetry() + 1);
++                        logWarning << device << "node descriptor response invalid:" << reason << ", retry" << device->interviewRetry();
++                        interviewDevice(device);
++                        break;
++                    }
++
++                    device->setInterviewRetry(0);
++                    interviewError(device, reason);
++                    break;
++                }
++
++                device->setLogicalType(logicalType);
+                 device->setManufacturerCode(qFromLittleEndian(response->manufacturerCode));
+ 
+                 logInfo << device << "node descriptor received, manufacturer code is" << QString::asprintf("0x%04x", device->manufacturerCode()) << "and logical type is" << QString(device->logicalType() == LogicalType::Router ? "router" : "end device");
+@@ -2338,7 +2376,7 @@
+ 
+ void ZigBee::handleRequests(void)
+ {
+-    if (m_busy)
++    if (m_busy || m_adapter->busy())
+     {
+         m_requestTimer->start(BUSY_RETRY_INTERVAL);
+         return;
+--- a/homed-zigbee.pro
++++ b/homed-zigbee.pro
+@@ -15,6 +15,7 @@
+     adapter.h \
+     binding.h \
+     controller.h \
++    deconz.h \
+     device.h \
+     ezsp.h \
+     poll.h \
+@@ -43,6 +44,7 @@
+     adapter.cpp \
+     binding.cpp \
+     controller.cpp \
++    deconz.cpp \
+     device.cpp \
+     ezsp.cpp \
+     poll.cpp \
+--- /dev/null
++++ b/deconz.h
+@@ -0,0 +1,116 @@
++#ifndef DECONZ_H
++#define DECONZ_H
++
++#define DECONZ_APS_DATA_CONFIRM             0x04
++#define DECONZ_DEVICE_STATE                 0x07
++#define DECONZ_CHANGE_NETWORK_STATE         0x08
++#define DECONZ_READ_PARAMETER               0x0A
++#define DECONZ_WRITE_PARAMETER              0x0B
++#define DECONZ_VERSION                      0x0D
++#define DECONZ_DEVICE_STATE_CHANGED         0x0E
++#define DECONZ_APS_DATA_REQUEST             0x12
++#define DECONZ_APS_DATA_INDICATION          0x17
++
++#define DECONZ_SUCCESS                      0x00
++#define DECONZ_FAILURE                      0x01
++#define DECONZ_OFFLINE                      0x00
++#define DECONZ_JOINING                      0x01
++#define DECONZ_CONNECTED                    0x02
++#define DECONZ_FLAG_CONFIRM                 0x04
++#define DECONZ_FLAG_INDICATION              0x08
++#define DECONZ_FLAG_FREE_SLOTS              0x20
++
++#define DECONZ_PARAM_MAC_ADDRESS            0x01
++#define DECONZ_PARAM_NWK_PAN_ID             0x05
++#define DECONZ_PARAM_NWK_ADDRESS            0x07
++#define DECONZ_PARAM_NWK_EXT_PAN_ID         0x08
++#define DECONZ_PARAM_DESIGNED_COORDINATOR   0x09
++#define DECONZ_PARAM_CHANNEL_MASK           0x0A
++#define DECONZ_PARAM_APS_EXT_PAN_ID         0x0B
++#define DECONZ_PARAM_TRUST_CENTER_ADDRESS   0x0E
++#define DECONZ_PARAM_SECURITY_MODE          0x10
++#define DECONZ_PARAM_CONFIGURE_ENDPOINT     0x13
++#define DECONZ_PARAM_PREDEFINED_PAN_ID      0x15
++#define DECONZ_PARAM_NETWORK_KEY            0x18
++#define DECONZ_PARAM_LINK_KEY               0x19
++#define DECONZ_PARAM_CURRENT_CHANNEL        0x1C
++#define DECONZ_PARAM_PERMIT_JOIN            0x21
++#define DECONZ_PARAM_PROTOCOL_VERSION       0x22
++#define DECONZ_PARAM_NWK_UPDATE_ID          0x24
++#define DECONZ_PARAM_WATCHDOG_TTL           0x26
++#define DECONZ_PARAM_FRAME_COUNTER          0x27
++#define DECONZ_PARAM_ZDP_RESPONSE_HANDLING  0x28
++
++#define DECONZ_RADIUS                       0x1E
++
++#include "adapter.h"
++
++class Deconz : public Adapter
++{
++    Q_OBJECT
++
++public:
++
++    Deconz(QSettings *config, QObject *parent) : Adapter(config, parent), m_sequence(0), m_command(0), m_replyStatus(0xFF), m_requestCounter(0), m_state(0), m_commandReply(false), m_started(false), m_busy(false), m_queued(false), m_pollPending(false), m_suppressPoll(false) {}
++
++    bool unicastRequest(quint8 id, quint16 networkAddress, quint8 srcEndPointId, quint8 dstEndPointId, quint16 clusterId, const QByteArray &payload) override;
++    bool busy(void) override { return m_busy; }
++    bool multicastRequest(quint8 id, quint16 groupId, quint8 srcEndPointId, quint8 dstEndPointId, quint16 clusterId, const QByteArray &payload) override;
++
++    bool unicastInterPanRequest(quint8 id, const QByteArray &ieeeAddress, quint16 clusterId, const QByteArray &payload) override;
++    bool broadcastInterPanRequest(quint8 id, quint16 clusterId, const QByteArray &payload) override;
++
++    bool setInterPanChannel(quint8 channel) override;
++    void resetInterPanChannel(void) override;
++
++private:
++
++    quint8 m_sequence, m_command, m_replyStatus, m_requestCounter, m_state;
++    bool m_commandReply, m_started;
++    bool m_busy;
++    bool m_queued;
++
++    QByteArray m_replyData;
++    QMap <quint8, quint8> m_requests;
++
++    QByteArray encodeFrame(quint8 cmd, quint8 seq, quint8 status, const QByteArray &payload, bool withLen);
++    bool sendCommand(quint8 cmd, const QByteArray &payload = QByteArray(), bool withLen = false);
++    bool sendNow(quint8 cmd, const QByteArray &payload, bool withLen);
++
++    struct PendingCommand
++    {
++        quint8 cmd;
++        QByteArray payload;
++        bool withLen;
++    };
++
++    QList <PendingCommand> m_pending;
++    bool m_pollPending;
++    bool m_suppressPoll;
++    void parsePacket(quint8 cmd, quint8 seq, quint8 status, const QByteArray &raw);
++
++    bool readParameter(quint8 id, QByteArray &value);
++    bool writeParameter(quint8 id, const QByteArray &value);
++    bool changeNetworkState(quint8 state);
++    bool startCoordinator(void);
++    bool apsRequest(quint8 id, quint8 addressMode, quint64 address, quint8 srcEndPointId, quint8 dstEndPointId, quint16 clusterId, const QByteArray &payload);
++    void processIndication(void);
++    void processConfirm(void);
++
++    void softReset(void) override;
++    void parseData(void) override;
++    bool permitJoin(bool enabled) override;
++
++private slots:
++
++    void handleQueue(void) override;
++    void pollState(void);
++
++signals:
++
++    void dataReceived(void);
++
++};
++
++#endif
++
+--- /dev/null
++++ b/deconz.cpp
+@@ -0,0 +1,653 @@
++#include <QThread>
++#include <QtEndian>
++#include "deconz.h"
++#include "logger.h"
++#include "zcl.h"
++
++static void deconzAppendLe16(QByteArray &buffer, quint16 value)
++{
++    buffer.append(static_cast <char> (value & 0xFF));
++    buffer.append(static_cast <char> ((value >> 8) & 0xFF));
++}
++
++static quint16 deconzReadLe16(const QByteArray &buffer, int offset)
++{
++    return static_cast <quint16> (static_cast <quint8> (buffer.at(offset))) | (static_cast <quint16> (static_cast <quint8> (buffer.at(offset + 1))) << 8);
++}
++
++bool Deconz::unicastRequest(quint8 id, quint16 networkAddress, quint8 srcEndPointId, quint8 dstEndPointId, quint16 clusterId, const QByteArray &payload)
++{
++    return apsRequest(id, 0x02, networkAddress, srcEndPointId, dstEndPointId, clusterId, payload);
++}
++
++bool Deconz::multicastRequest(quint8 id, quint16 groupId, quint8 srcEndPointId, quint8 dstEndPointId, quint16 clusterId, const QByteArray &payload)
++{
++    return apsRequest(id, 0x01, groupId, srcEndPointId, dstEndPointId, clusterId, payload);
++}
++
++bool Deconz::unicastInterPanRequest(quint8, const QByteArray &, quint16, const QByteArray &)
++{
++    return false;
++}
++
++bool Deconz::broadcastInterPanRequest(quint8, quint16, const QByteArray &)
++{
++    return false;
++}
++
++bool Deconz::setInterPanChannel(quint8)
++{
++    return false;
++}
++
++void Deconz::resetInterPanChannel(void)
++{
++}
++
++QByteArray Deconz::encodeFrame(quint8 cmd, quint8 seq, quint8 status, const QByteArray &payload, bool withLen)
++{
++    QByteArray frame;
++
++    frame.append(static_cast <char> (cmd));
++    frame.append(static_cast <char> (seq));
++    frame.append(static_cast <char> (status));
++    deconzAppendLe16(frame, static_cast <quint16> (5 + (withLen ? 2 : 0) + payload.length()));
++
++    if (withLen)
++        deconzAppendLe16(frame, static_cast <quint16> (payload.length()));
++
++    frame.append(payload);
++
++    quint16 sum = 0;
++
++    for (int i = 0; i < frame.length(); i++)
++        sum += static_cast <quint8> (frame.at(i));
++
++    deconzAppendLe16(frame, static_cast <quint16> (0 - sum));
++
++    QByteArray result;
++    result.append(static_cast <char> (0xC0));
++
++    for (int i = 0; i < frame.length(); i++)
++    {
++        char b = frame.at(i);
++
++        if (static_cast <quint8> (b) == 0xC0)
++        {
++            result.append(static_cast <char> (0xDB));
++            result.append(static_cast <char> (0xDC));
++        }
++        else if (static_cast <quint8> (b) == 0xDB)
++        {
++            result.append(static_cast <char> (0xDB));
++            result.append(static_cast <char> (0xDD));
++        }
++        else
++            result.append(b);
++    }
++
++    result.append(static_cast <char> (0xC0));
++
++    return result;
++}
++
++bool Deconz::sendCommand(quint8 cmd, const QByteArray &payload, bool withLen)
++{
++    m_queued = false;
++
++    if (m_busy)
++    {
++        logDebug(m_adapterDebug) << "deCONZ busy (active cmd" << QString::asprintf("0x%02x", m_command) << "reply" << m_commandReply << "), queued cmd" << QString::asprintf("0x%02x", cmd);
++
++        PendingCommand pending;
++
++        pending.cmd = cmd;
++        pending.payload = payload;
++        pending.withLen = withLen;
++        m_pending.append(pending);
++        m_queued = true;
++
++        return true;
++    }
++
++    m_busy = true;
++
++    bool ok = sendNow(cmd, payload, withLen);
++
++    while (!m_pending.isEmpty())
++    {
++        PendingCommand pending = m_pending.takeFirst();
++
++        logDebug(m_adapterDebug) << "deCONZ drain queued cmd" << QString::asprintf("0x%02x", pending.cmd);
++
++        sendNow(pending.cmd, pending.payload, pending.withLen);
++    }
++
++    m_busy = false;
++
++    logDebug(m_adapterDebug) << "deCONZ released, pending" << m_pending.length();
++
++    if (m_pollPending && m_started && !m_suppressPoll)
++    {
++        m_pollPending = false;
++        QTimer::singleShot(0, this, &Deconz::pollState);
++    }
++
++    return ok;
++}
++
++bool Deconz::sendNow(quint8 cmd, const QByteArray &payload, bool withLen)
++{
++    m_sequence++;
++
++    if (!m_sequence)
++        m_sequence++;
++
++    m_command = cmd;
++    m_replyStatus = 0xFF;
++    m_replyData.clear();
++    m_commandReply = true;
++
++    QByteArray frame = encodeFrame(cmd, m_sequence, 0x00, payload, withLen);
++
++    logDebug(m_adapterDebug) << "deCONZ data sent:" << frame.toHex(':');
++    sendData(frame);
++
++    bool ok = waitForSignal(this, SIGNAL(dataReceived()), ADAPTER_REQUEST_TIMEOUT);
++
++    m_commandReply = false;
++
++    return ok;
++}
++
++void Deconz::parsePacket(quint8 cmd, quint8 seq, quint8 status, const QByteArray &raw)
++{
++    QByteArray body = raw;
++
++    switch (cmd)
++    {
++        case DECONZ_READ_PARAMETER:
++        case DECONZ_WRITE_PARAMETER:
++        case DECONZ_APS_DATA_REQUEST:
++        case DECONZ_APS_DATA_INDICATION:
++        case DECONZ_APS_DATA_CONFIRM:
++
++            if (body.length() < 2)
++                return;
++
++            body = body.mid(2);
++            break;
++    }
++
++    logDebug(m_adapterDebug) << "deCONZ data received:" << QString::asprintf("0x%02x", cmd) << body.toHex(':');
++
++    if (cmd == DECONZ_DEVICE_STATE_CHANGED && seq == 0)
++    {
++        if (!body.isEmpty())
++            m_state = static_cast <quint8> (body.at(0));
++
++        if (m_started)
++        {
++            if (!m_busy && !m_commandReply)
++                QTimer::singleShot(0, this, &Deconz::pollState);
++            else
++                m_pollPending = true;
++        }
++
++        return;
++    }
++
++    if (cmd == m_command && seq == m_sequence && m_commandReply)
++    {
++        m_replyStatus = status;
++        m_replyData = body;
++        m_commandReply = false;
++
++        emit dataReceived();
++    }
++}
++
++void Deconz::parseData(void)
++{
++    while (!m_buffer.isEmpty())
++    {
++        int start = m_buffer.indexOf(static_cast <char> (0xC0));
++
++        if (start < 0)
++        {
++            m_buffer.clear();
++            return;
++        }
++
++        if (start > 0)
++            m_buffer.remove(0, start);
++
++        int end = m_buffer.indexOf(static_cast <char> (0xC0), 1);
++
++        if (end < 0)
++        {
++            if (m_buffer.length() > 1024)
++                m_buffer.clear();
++
++            return;
++        }
++
++        QByteArray raw = m_buffer.mid(1, end - 1);
++        m_buffer.remove(0, end + 1);
++
++        if (raw.isEmpty())
++            continue;
++
++        logDebug(m_portDebug) << "Frame received:" << raw.toHex(':');
++
++        QByteArray frame;
++
++        for (int i = 0; i < raw.length(); i++)
++        {
++            char b = raw.at(i);
++
++            if (static_cast <quint8> (b) == 0xDB && i + 1 < raw.length())
++            {
++                char n = raw.at(++i);
++
++                if (static_cast <quint8> (n) == 0xDC)
++                    frame.append(static_cast <char> (0xC0));
++                else if (static_cast <quint8> (n) == 0xDD)
++                    frame.append(static_cast <char> (0xDB));
++                else
++                    frame.append(n);
++            }
++            else
++                frame.append(b);
++        }
++
++        m_queue.enqueue(frame);
++    }
++}
++
++void Deconz::handleQueue(void)
++{
++    while (!m_queue.isEmpty())
++    {
++        QByteArray frame = m_queue.dequeue();
++
++        if (frame.length() < 7)
++            continue;
++
++        quint16 sum = 0;
++
++        for (int i = 0; i < frame.length() - 2; i++)
++            sum += static_cast <quint8> (frame.at(i));
++
++        if (static_cast <quint16> (sum + deconzReadLe16(frame, frame.length() - 2)) != 0)
++        {
++            logWarning << "Packet" << frame.toHex(':') << "checksum mismatch";
++            continue;
++        }
++
++        parsePacket(static_cast <quint8> (frame.at(0)), static_cast <quint8> (frame.at(1)), static_cast <quint8> (frame.at(2)), frame.mid(5, frame.length() - 7));
++    }
++}
++
++bool Deconz::readParameter(quint8 id, QByteArray &value)
++{
++    QByteArray payload;
++
++    payload.append(static_cast <char> (id));
++
++    if (!sendCommand(DECONZ_READ_PARAMETER, payload, true) || m_queued || m_replyStatus)
++        return false;
++
++    if (m_replyData.isEmpty() || static_cast <quint8> (m_replyData.at(0)) != id)
++        return false;
++
++    value = m_replyData.mid(1);
++
++    return true;
++}
++
++bool Deconz::writeParameter(quint8 id, const QByteArray &value)
++{
++    QByteArray payload;
++
++    payload.append(static_cast <char> (id));
++    payload.append(value);
++
++    return sendCommand(DECONZ_WRITE_PARAMETER, payload, true) && (m_queued || !m_replyStatus);
++}
++
++bool Deconz::changeNetworkState(quint8 state)
++{
++    return sendCommand(DECONZ_CHANGE_NETWORK_STATE, QByteArray(1, static_cast <char> (state))) && (m_queued || !m_replyStatus);
++}
++
++bool Deconz::apsRequest(quint8 id, quint8 addressMode, quint64 address, quint8 srcEndPointId, quint8 dstEndPointId, quint16 clusterId, const QByteArray &payload)
++{
++    quint8 requestId = m_requestCounter;
++
++    do
++    {
++        requestId++;
++    }
++    while (!requestId || m_requests.contains(requestId));
++
++    m_requestCounter = requestId;
++
++    quint16 profileId = (srcEndPointId || dstEndPointId) ? PROFILE_HA : 0x0000;
++
++    QByteArray request;
++
++    request.append(static_cast <char> (requestId));
++    request.append(static_cast <char> (0x00));
++    request.append(static_cast <char> (addressMode));
++
++    if (addressMode == 0x03)
++    {
++        quint64 value = address;
++
++        for (int i = 0; i < 8; i++)
++            request.append(static_cast <char> ((value >> (8 * i)) & 0xFF));
++    }
++    else
++        deconzAppendLe16(request, static_cast <quint16> (address));
++
++    if (addressMode != 0x01)
++        request.append(static_cast <char> (dstEndPointId));
++
++    deconzAppendLe16(request, profileId);
++    deconzAppendLe16(request, clusterId);
++    request.append(static_cast <char> (srcEndPointId));
++    deconzAppendLe16(request, static_cast <quint16> (payload.length()));
++    request.append(payload);
++    request.append(static_cast <char> (0x00));
++    request.append(static_cast <char> (DECONZ_RADIUS));
++
++    m_requests.insert(requestId, id);
++
++    if (!sendCommand(DECONZ_APS_DATA_REQUEST, request, true) || (!m_queued && m_replyStatus))
++    {
++        m_requests.remove(requestId);
++        return false;
++    }
++
++    return true;
++}
++
++void Deconz::processIndication(void)
++{
++    if (!sendCommand(DECONZ_APS_DATA_INDICATION) || m_replyStatus)
++        return;
++
++    const QByteArray &body = m_replyData;
++
++    if (body.length() < 17)
++        return;
++
++    quint16 srcAddress = deconzReadLe16(body, 6);
++    quint8 srcEndpointId = static_cast <quint8> (body.at(8));
++    quint16 profileId = deconzReadLe16(body, 9);
++    quint16 clusterId = deconzReadLe16(body, 11);
++    quint16 length = deconzReadLe16(body, 13);
++
++    if (body.length() < 15 + length)
++        return;
++
++    QByteArray data = body.mid(15, length);
++    quint8 linkQuality = body.length() >= 15 + length + 3 ? static_cast <quint8> (body.at(15 + length + 2)) : 0;
++
++    if (!profileId)
++    {
++        if (clusterId == ZDO_DEVICE_ANNOUNCE && data.length() >= 11)
++        {
++            quint16 networkAddress = static_cast <quint16> (static_cast <quint8> (data.at(1))) | (static_cast <quint16> (static_cast <quint8> (data.at(2))) << 8);
++            QByteArray ieeeAddress(8, 0);
++
++            for (int i = 0; i < 8; i++)
++                ieeeAddress[i] = data.at(3 + 7 - i);
++
++            emit deviceJoined(ieeeAddress, networkAddress);
++        }
++
++        else if (data.length() > 1)
++            emit zdoMessageReveived(srcAddress, clusterId, data.mid(1));
++        else if (!data.isEmpty())
++            logWarning << "deCONZ ZDO payload too short, ignored:" << QString::asprintf("cluster 0x%04x", clusterId) << data.toHex(':');
++    }
++    else
++        emit zclMessageReveived(srcAddress, srcEndpointId, clusterId, linkQuality, data);
++}
++
++void Deconz::processConfirm(void)
++{
++    if (!sendCommand(DECONZ_APS_DATA_CONFIRM) || m_replyStatus)
++        return;
++
++    const QByteArray &body = m_replyData;
++
++    if (body.length() < 8)
++        return;
++
++    quint8 requestId = static_cast <quint8> (body.at(1)), addressMode = static_cast <quint8> (body.at(2));
++    int offset = 3 + (addressMode == 0x03 ? 8 : 2);
++
++    if (addressMode != 0x01)
++        offset++;
++
++    offset++;
++
++    if (offset >= body.length())
++        return;
++
++    quint8 status = static_cast <quint8> (body.at(offset));
++    auto it = m_requests.find(requestId);
++
++    if (it != m_requests.end())
++    {
++        emit requestFinished(it.value(), status);
++        m_requests.erase(it);
++    }
++}
++
++void Deconz::pollState(void)
++{
++    if (!m_started || m_busy || m_commandReply)
++        return;
++
++    if (!sendCommand(DECONZ_DEVICE_STATE) || m_replyStatus)
++        return;
++
++    m_state = m_replyData.isEmpty() ? 0 : static_cast <quint8> (m_replyData.at(0));
++
++    bool more = false;
++
++    if (m_state & DECONZ_FLAG_INDICATION)
++    {
++        processIndication();
++        more = true;
++    }
++
++    if (m_state & DECONZ_FLAG_CONFIRM)
++    {
++        processConfirm();
++        more = true;
++    }
++
++    if (more)
++        QTimer::singleShot(0, this, &Deconz::pollState);
++}
++
++bool Deconz::startCoordinator(void)
++{
++    if (!sendCommand(DECONZ_VERSION) || m_replyStatus)
++    {
++        logWarning << "Adapter version request failed";
++        return false;
++    }
++
++    quint32 version = 0;
++
++    for (int i = 0; i < 4 && i < m_replyData.length(); i++)
++        version |= static_cast <quint32> (static_cast <quint8> (m_replyData.at(i))) << (8 * i);
++
++    m_manufacturerName = "pulsar";
++    m_modelName = "Midi deCONZ";
++    m_firmware = QString::asprintf("%08x", version);
++
++    logInfo << "Adapter type: deCONZ" << m_firmware.toUtf8().constData();
++
++    if (!sendCommand(DECONZ_DEVICE_STATE) || m_replyStatus)
++    {
++        logWarning << "Device state request failed";
++        return false;
++    }
++
++    m_state = m_replyData.isEmpty() ? 0 : static_cast <quint8> (m_replyData.at(0));
++
++    QByteArray value;
++
++    if (!readParameter(DECONZ_PARAM_NWK_PAN_ID, value) || value.length() < 2)
++    {
++        logWarning << "Network state request failed";
++        return false;
++    }
++
++    quint16 panId = deconzReadLe16(value, 0);
++
++    if (panId == 0xFFFF)
++    {
++        quint32 mask = static_cast <quint32> (1) << m_channel;
++        QByteArray channelMask(4, 0);
++
++        channelMask[0] = static_cast <char> (mask & 0xFF);
++        channelMask[1] = static_cast <char> ((mask >> 8) & 0xFF);
++        channelMask[2] = static_cast <char> ((mask >> 16) & 0xFF);
++        channelMask[3] = static_cast <char> ((mask >> 24) & 0xFF);
++
++        if (!writeParameter(DECONZ_PARAM_CHANNEL_MASK, channelMask))
++        {
++            logWarning << "Set channel request failed";
++            return false;
++        }
++
++        if (m_panId)
++        {
++            QByteArray pan;
++
++            deconzAppendLe16(pan, m_panId);
++
++            if (!writeParameter(DECONZ_PARAM_NWK_PAN_ID, pan))
++            {
++                logWarning << "Set PAN ID request failed";
++                return false;
++            }
++        }
++
++        QByteArray key(1, static_cast <char> (0x00));
++
++        key.append(m_networkKey.left(16));
++
++        if (!writeParameter(DECONZ_PARAM_NETWORK_KEY, key))
++        {
++            logWarning << "Set network key request failed";
++            return false;
++        }
++
++        if (!writeParameter(DECONZ_PARAM_DESIGNED_COORDINATOR, QByteArray(1, static_cast <char> (0x01))))
++        {
++            logWarning << "Set coordinator flag request failed";
++            return false;
++        }
++
++        if (!changeNetworkState(DECONZ_OFFLINE) || !changeNetworkState(DECONZ_CONNECTED))
++        {
++            logWarning << "Change network state request failed";
++            return false;
++        }
++
++        bool formed = false;
++
++        for (int i = 0; i < 100 && !formed; i++)
++        {
++            if (readParameter(DECONZ_PARAM_CURRENT_CHANNEL, value) && !value.isEmpty() && static_cast <quint8> (value.at(0)))
++                formed = true;
++
++            if (!formed)
++                QThread::msleep(100);
++        }
++
++        if (!formed)
++        {
++            logWarning << "Network formation failed";
++            return false;
++        }
++
++        logInfo << "New network started";
++    }
++    else if (!changeNetworkState(DECONZ_CONNECTED))
++    {
++        logWarning << "Change network state request failed";
++        return false;
++    }
++
++    if (!readParameter(DECONZ_PARAM_MAC_ADDRESS, value) || value.length() < 8)
++    {
++        logWarning << "Coordinator address request failed";
++        return false;
++    }
++
++    m_ieeeAddress = value.left(8);
++
++    if (readParameter(DECONZ_PARAM_NWK_PAN_ID, value) && value.length() >= 2)
++        panId = deconzReadLe16(value, 0);
++
++    quint8 channel = 0;
++
++    if (readParameter(DECONZ_PARAM_CURRENT_CHANNEL, value) && !value.isEmpty())
++        channel = static_cast <quint8> (value.at(0));
++
++    if (readParameter(DECONZ_PARAM_NETWORK_KEY, value) && value.length() >= 17)
++        m_networkKey = value.mid(1, 16);
++
++    logInfo << "deCONZ coordinator ready, PAN ID:" << QString::asprintf("0x%04x", panId) << "channel" << channel;
++
++    m_started = true;
++    m_ready = true;
++
++    emit coordinatorReady();
++
++    return true;
++}
++
++void Deconz::softReset(void)
++{
++    m_started = false;
++    m_ready = false;
++    m_pollPending = false;
++    m_suppressPoll = true;
++    m_resetTimer->stop();
++
++    if (!startCoordinator())
++    {
++        m_suppressPoll = false;
++        logWarning << "Coordinator startup failed";
++        m_resetTimer->start(RESET_TIMEOUT);
++        return;
++    }
++
++    m_suppressPoll = false;
++    QTimer::singleShot(0, this, &Deconz::pollState);
++}
++
++bool Deconz::permitJoin(bool enabled)
++{
++    quint8 duration = enabled ? static_cast <quint8> (m_permitJoinTimeout ? qMin(254, m_permitJoinTimeout * 60) : 254) : 0x00;
++
++    if (!writeParameter(DECONZ_PARAM_PERMIT_JOIN, QByteArray(1, static_cast <char> (duration))))
++    {
++        logWarning << "Set permit join request failed";
++        return false;
++    }
++
++    return true;
++}
++

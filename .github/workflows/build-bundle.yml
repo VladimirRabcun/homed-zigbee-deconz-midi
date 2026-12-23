@@ -1,0 +1,206 @@
+name: Сборка базового комплекта
+
+on:
+  push:
+    paths:
+      - homed-https-get.c
+      - homed-mqtt-check.c
+      - zigbee_service.rs
+  schedule:
+    - cron: '30 4 * * *'
+  workflow_dispatch:
+    inputs:
+      pulsar_ref:
+        description: "Тег pulsar (пусто — последний релиз)"
+        required: false
+        default: ""
+      force:
+        description: "Пересобрать, даже если версия pulsar не изменилась"
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-bundle
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Определить версию pulsar и необходимость сборки
+        id: resolve
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PULSAR_REF_INPUT: ${{ github.event.inputs.pulsar_ref }}
+          FORCE_INPUT: ${{ github.event.inputs.force }}
+        run: |
+          set -euo pipefail
+          ref="${PULSAR_REF_INPUT:-}"
+          if [ -z "$ref" ]; then
+            ref=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/Morvex885/pulsar/releases/latest" \
+              | jq -r '.tag_name // empty')
+          fi
+          if [ -z "$ref" ]; then
+            echo "Не удалось определить версию pulsar" >&2
+            exit 1
+          fi
+          version="${ref#v}"
+          current=$(tar -xOzf homed-midi-bundle.tar.gz version-base.txt 2>/dev/null \
+            | sed -n 's/^zigbee_service pulsar-\([^ ]*\).*/\1/p' | head -n 1 || true)
+
+          should_build=true
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "$FORCE_INPUT" != "true" ] && [ "$current" = "$version" ]; then
+            should_build=false
+          fi
+
+          {
+            echo "pulsar_ref=$ref"
+            echo "pulsar_version=$version"
+            echo "should_build=$should_build"
+          } >> "$GITHUB_OUTPUT"
+          echo "PULSAR_REF=$ref" >> "$GITHUB_ENV"
+          echo "PULSAR_VERSION=$version" >> "$GITHUB_ENV"
+          echo "pulsar_ref=$ref current=$current should_build=$should_build"
+
+      - name: Подготовить QEMU для armhf
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm
+
+      - name: Собрать helper-скрипты (armhf)
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p .bundle-build
+          docker run --rm --platform linux/arm/v7 \
+            -v "$PWD:/src" -w /src ubuntu:22.04 bash -c '
+              set -euxo pipefail
+              apt-get update
+              DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev libssl-dev
+              gcc -O2 -s -o /src/.bundle-build/homed-https-get homed-https-get.c -lssl -lcrypto
+              gcc -O2 -Os -s -o /src/.bundle-build/homed-mqtt-check homed-mqtt-check.c
+            '
+          chmod 755 .bundle-build/homed-https-get .bundle-build/homed-mqtt-check
+
+      - name: Подготовить исходники и прошивки pulsar
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf .bundle-build/pulsar
+          mkdir -p .bundle-build/pulsar
+          curl -fsSL "https://github.com/Morvex885/pulsar/archive/${PULSAR_REF}.tar.gz" \
+            | tar -xz --strip-components=1 -C .bundle-build/pulsar
+          mkdir -p .bundle-build/pulsar/satellite/crates/pulsar-zigbee/src/bin
+          cp zigbee_service.rs .bundle-build/pulsar/satellite/crates/pulsar-zigbee/src/bin/zigbee_service.rs
+          curl -fsSL "https://github.com/Morvex885/pulsar/releases/download/${PULSAR_REF}/zigbee-coordinator.ybl" \
+            -o .bundle-build/zigbee-coordinator.ybl
+          curl -fsSL "https://github.com/Morvex885/pulsar/releases/download/${PULSAR_REF}/zigbee-router.ybl" \
+            -o .bundle-build/zigbee-router.ybl
+
+      - name: Установить Rust из pulsar
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' .bundle-build/pulsar/satellite/rust-toolchain.toml | head -n1)
+          [ -n "$channel" ] || channel=stable
+          rustup toolchain install "$channel" --profile minimal --target armv7-unknown-linux-gnueabihf
+          echo "Rust $channel установлен"
+
+      - name: Установить Zig
+        if: steps.resolve.outputs.should_build == 'true'
+        uses: goto-bus-stop/setup-zig@v2
+        with:
+          version: 0.14.1
+
+      - name: Установить cargo-zigbuild
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/zigbuild-venv"
+          "$RUNNER_TEMP/zigbuild-venv/bin/pip" install --quiet --disable-pip-version-check cargo-zigbuild==0.24.0
+          echo "$RUNNER_TEMP/zigbuild-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Собрать zigbee_service (armhf)
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd .bundle-build/pulsar/satellite
+          export CARGO_ZIGBUILD_ZIG_PATH="$(command -v zig)"
+          export CARGO_ZIGBUILD_PYTHON_PATH=/nonexistent/python3
+          export RUSTFLAGS="-C target-cpu=cortex-a53"
+          cargo zigbuild --release --locked \
+            --target armv7-unknown-linux-gnueabihf.2.23 \
+            -p pulsar-zigbee --bin zigbee_service
+          zig objcopy --strip-all \
+            target/armv7-unknown-linux-gnueabihf/release/zigbee_service \
+            "$GITHUB_WORKSPACE/.bundle-build/zigbee_service"
+          chmod 755 "$GITHUB_WORKSPACE/.bundle-build/zigbee_service"
+
+      - name: Собрать homed-midi-bundle.tar.gz
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf .bundle-stage
+          mkdir -p .bundle-stage
+          tar -xzf homed-midi-bundle.tar.gz -C .bundle-stage
+          rm -rf .bundle-stage/external
+          mkdir -p .bundle-stage/zigbee
+          cp .bundle-build/homed-https-get .bundle-stage/homed-https-get
+          cp .bundle-build/homed-mqtt-check .bundle-stage/homed-mqtt-check
+          cp .bundle-build/zigbee_service .bundle-stage/zigbee/zigbee_service
+          cp .bundle-build/zigbee-coordinator.ybl .bundle-stage/zigbee/zigbee-coordinator.ybl
+          cp .bundle-build/zigbee-router.ybl .bundle-stage/zigbee/zigbee-router.ybl
+
+          ybl_ver() {
+            od -An -tx1 -N6 "$1" | awk '{print $6 $5 $4 $3}'
+          }
+          {
+            printf 'zigbee_service pulsar-%s (armv7)\n' "$PULSAR_VERSION"
+            printf 'zigbee-coordinator.ybl %s\n' "$(ybl_ver .bundle-stage/zigbee/zigbee-coordinator.ybl)"
+            printf 'zigbee-router.ybl %s\n' "$(ybl_ver .bundle-stage/zigbee/zigbee-router.ybl)"
+          } > .bundle-stage/version-base.txt
+          cat .bundle-stage/version-base.txt
+
+          tar --sort=name --owner=0 --group=0 --numeric-owner \
+            -czf homed-midi-bundle.tar.gz -C .bundle-stage \
+            homed-https-get homed-mqtt-check zstd zstdlib zigbee version-base.txt
+
+          for f in homed-https-get homed-mqtt-check zstd zstdlib/libzstd.so.1 \
+                   zigbee/zigbee_service zigbee/zigbee-coordinator.ybl zigbee/zigbee-router.ybl \
+                   version-base.txt; do
+            tar -tzf homed-midi-bundle.tar.gz | grep -Fxq "$f" || { echo "Нет $f в комплекте" >&2; exit 1; }
+          done
+          ls -l homed-midi-bundle.tar.gz
+
+      - name: Опубликовать обновлённый комплект
+        if: steps.resolve.outputs.should_build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add homed-midi-bundle.tar.gz
+          if git diff --cached --quiet; then
+            echo "Комплект не изменился"
+            exit 0
+          fi
+          git commit -m "Обновить базовый комплект (pulsar ${PULSAR_REF})"
+          git push
