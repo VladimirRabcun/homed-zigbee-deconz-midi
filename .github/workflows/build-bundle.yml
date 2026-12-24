@@ -183,10 +183,11 @@ jobs:
             -czf homed-midi-bundle.tar.gz -C .bundle-stage \
             homed-https-get homed-mqtt-check zstd zstdlib zigbee version-base.txt
 
+          tar -tzf homed-midi-bundle.tar.gz > "$RUNNER_TEMP/bundle-list.txt"
           for f in homed-https-get homed-mqtt-check zstd zstdlib/libzstd.so.1 \
                    zigbee/zigbee_service zigbee/zigbee-coordinator.ybl zigbee/zigbee-router.ybl \
                    version-base.txt; do
-            tar -tzf homed-midi-bundle.tar.gz | grep -Fxq "$f" || { echo "Нет $f в комплекте" >&2; exit 1; }
+            grep -Fxq "$f" "$RUNNER_TEMP/bundle-list.txt" || { echo "Нет $f в комплекте" >&2; exit 1; }
           done
           ls -l homed-midi-bundle.tar.gz
 
