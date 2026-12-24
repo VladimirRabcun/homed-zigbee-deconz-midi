@@ -92,8 +92,8 @@ jobs:
               DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gcc libc6-dev libssl-dev
               gcc -O2 -s -o /src/.bundle-build/homed-https-get homed-https-get.c -lssl -lcrypto
               gcc -O2 -Os -s -o /src/.bundle-build/homed-mqtt-check homed-mqtt-check.c
+              chmod 755 /src/.bundle-build/homed-https-get /src/.bundle-build/homed-mqtt-check
             '
-          chmod 755 .bundle-build/homed-https-get .bundle-build/homed-mqtt-check
 
       - name: Подготовить исходники и прошивки pulsar
         if: steps.resolve.outputs.should_build == 'true'
